@@ -32,6 +32,7 @@ import (
 	"github.com/nicocha30/ligolo-ng/cmd/proxy/app"
 	"github.com/nicocha30/ligolo-ng/pkg/controller"
 	"github.com/sirupsen/logrus"
+	"golang.org/x/crypto/acme/autocert"
 )
 
 var (
@@ -53,8 +54,11 @@ func main() {
 	var versionFlag = flag.Bool("version", false, "show the current version")
 	var hideBanner = flag.Bool("nobanner", false, "don't show banner on startup")
 	var configFile = flag.String("config", "", "the config file to use")
+	var selfcertCache = flag.String("selfcert-cache", "", "directory used to cache self-signed certificates")
+	var historyFile = flag.String("history", "", "readline history file")
 	var daemonMode = flag.Bool("daemon", false, "run as daemon mode (no CLI)")
 	var apiListenAddr = flag.String("api-laddr", "", "API server listening address (default: 127.0.0.1:8080)")
+	var maxInflight = flag.Int("max-inflight", 4096, "maximum number of in-flight TCP connection requests per tunnel")
 	var cpuprofile = flag.String("cpuprofile", "", "write cpu profile to `file`")
 	var memprofile = flag.String("memprofile", "", "write memory profile to `file`")
 
@@ -66,6 +70,10 @@ func main() {
 		flag.PrintDefaults()
 	}
 	flag.Parse()
+	setFlags := make(map[string]struct{})
+	flag.Visit(func(f *flag.Flag) {
+		setFlags[f.Name] = struct{}{}
+	})
 
 	if *cpuprofile != "" {
 		f, err := os.Create(*cpuprofile)
@@ -81,8 +89,26 @@ func main() {
 
 	config.InitConfig(*configFile)
 
+	configuredSelfcertCache := config.Config.GetString("proxy.selfcertcache")
+	if _, ok := setFlags["selfcert-cache"]; ok {
+		configuredSelfcertCache = *selfcertCache
+	}
+	configuredHistoryFile := config.Config.GetString("proxy.historyfile")
+	if _, ok := setFlags["history"]; ok {
+		configuredHistoryFile = *historyFile
+	}
+	app.App.Config().HistoryFile = configuredHistoryFile
+
 	if *apiListenAddr != "" {
 		config.Config.Set("web.listen", *apiListenAddr)
+	}
+
+	configuredMaxInflight := config.Config.GetInt("proxy.maxinflight")
+	if _, ok := setFlags["max-inflight"]; ok {
+		configuredMaxInflight = *maxInflight
+	}
+	if err := app.SetMaxInflight(configuredMaxInflight); err != nil {
+		logrus.Fatal(err)
 	}
 
 	if *versionFlag {
@@ -123,7 +149,7 @@ func main() {
 	proxyController := controller.New(controller.ControllerConfig{
 		Address: *listenInterface,
 		CertManagerConfig: &tlsutils.CertManagerConfig{
-			SelfCertCache:   "ligolo-selfcerts",
+			SelfCertCache:   autocert.DirCache(configuredSelfcertCache),
 			Certfile:        *certFile,
 			Keyfile:         *keyFile,
 			DomainWhitelist: allowDomains,
@@ -147,33 +173,50 @@ func main() {
 		for {
 			remoteConn := <-proxyController.Connection
 
-			yamuxConn, err := yamux.Client(remoteConn, nil)
-			if err != nil {
-				logrus.Errorf("could not create yamux client, error: %v", err)
-				continue
-			}
-
-			agent, err := controller.NewAgent(yamuxConn)
-			if err != nil {
-				logrus.Errorf("could not register agent, error: %v", err)
-				continue
-			}
-
-			logrus.WithFields(logrus.Fields{"remote": remoteConn.RemoteAddr(), "name": agent.Name, "id": agent.SessionID}).Info("Agent joined.")
-
-			if err := app.RegisterAgent(agent); err != nil {
-				logrus.Errorf("could not register agent: %s", err.Error())
-			}
-
-			go func() {
-				// Check agent status
-				for {
-					select {
-					case <-agent.Session.CloseChan(): // Agent closed
-						logrus.WithFields(logrus.Fields{"remote": remoteConn.RemoteAddr(), "name": agent.Name, "id": agent.SessionID}).Warnf("Agent dropped.")
-						return
+			func() {
+				var yamuxConn *yamux.Session
+				defer func() {
+					if r := recover(); r != nil {
+						logrus.Errorf("agent registration panicked: %v", r)
+						if yamuxConn != nil {
+							_ = yamuxConn.Close()
+						} else {
+							_ = remoteConn.Close()
+						}
 					}
+				}()
+
+				var err error
+				yamuxConn, err = yamux.Client(remoteConn, nil)
+				if err != nil {
+					logrus.Errorf("could not create yamux client, error: %v", err)
+					_ = remoteConn.Close()
+					return
 				}
+
+				agent, err := controller.NewAgent(yamuxConn)
+				if err != nil {
+					logrus.Errorf("could not register agent, error: %v", err)
+					_ = yamuxConn.Close()
+					return
+				}
+
+				logrus.WithFields(logrus.Fields{"remote": remoteConn.RemoteAddr(), "name": agent.Name, "id": agent.SessionID}).Info("Agent joined.")
+
+				if err := app.RegisterAgent(agent); err != nil {
+					logrus.Errorf("could not register agent: %s", err.Error())
+				}
+
+				go func() {
+					// Check agent status
+					for {
+						select {
+						case <-agent.Session.CloseChan(): // Agent closed
+							logrus.WithFields(logrus.Fields{"remote": remoteConn.RemoteAddr(), "name": agent.Name, "id": agent.SessionID}).Warnf("Agent dropped.")
+							return
+						}
+					}
+				}()
 			}()
 
 		}

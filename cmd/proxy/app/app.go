@@ -17,6 +17,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -24,14 +25,15 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"github.com/nicocha30/ligolo-ng/cmd/proxy/config"
-	"github.com/nicocha30/ligolo-ng/pkg/proxy/netinfo"
 	"net"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/nicocha30/ligolo-ng/cmd/proxy/config"
+	"github.com/nicocha30/ligolo-ng/pkg/proxy/netinfo"
 
 	"github.com/AlecAivazis/survey/v2"
 	"github.com/desertbit/grumble"
@@ -47,6 +49,7 @@ import (
 var AgentList map[int]*controller.LigoloAgent
 var AgentListMutex sync.Mutex
 var ProxyController *controller.Controller
+var maxInflight = 4096
 
 // CurrentAgentID points to the selected agent in the UI (when running session)
 var CurrentAgentID int
@@ -59,6 +62,14 @@ var (
 	ErrAlreadyRunning = errors.New("already running")
 	ErrNotRunning     = errors.New("no tunnel started")
 )
+
+func SetMaxInflight(value int) error {
+	if value <= 0 {
+		return fmt.Errorf("max-inflight must be greater than 0, got %d", value)
+	}
+	maxInflight = value
+	return nil
+}
 
 func genRandomUUID() string {
 	b := make([]byte, 8)
@@ -97,7 +108,7 @@ func RegisterAgent(agent *controller.LigoloAgent) error {
 					}
 				}
 			}
-			
+
 			if sessionFunctional {
 				// Session is truly alive and working, reject duplicate
 				logrus.Infof("Agent %s already connected, rejecting duplicate from %s", agent.SessionID, agent.Session.RemoteAddr())
@@ -107,23 +118,23 @@ func RegisterAgent(agent *controller.LigoloAgent) error {
 				}
 				return fmt.Errorf("agent %s already connected", agent.SessionID)
 			}
-			
+
 			// Session is dead or non-functional, perform recovery
 			logrus.Infof("Recovering agent: %s (ID: %d)", registeredAgents.Name, agentID)
 			recovered = true
-			
+
 			// Close old session if it exists
 			if registeredAgents.Session != nil {
 				registeredAgents.Session.Close()
 			}
-			
+
 			// Update to new session
 			registeredAgents.Session = agent.Session
 
 			// FIXED: Check if tunnel was running and clean up properly
 			savedInterface := registeredAgents.Interface
 			tunnelWasRunning := registeredAgents.Running
-			
+
 			// ALWAYS restore tunnel if an interface was previously configured
 			if savedInterface != "" {
 				logrus.Infof("Restoring tunnel for agent %s on interface %s", registeredAgents.Name, savedInterface)
@@ -140,7 +151,7 @@ func RegisterAgent(agent *controller.LigoloAgent) error {
 
 				// Reset running flag
 				registeredAgents.Running = false
-				
+
 				// CRITICAL: Clean up any stale interface state
 				if netinfo.InterfaceExist(savedInterface) {
 					logrus.Infof("Cleaning up stale interface %s...", savedInterface)
@@ -169,7 +180,7 @@ func RegisterAgent(agent *controller.LigoloAgent) error {
 						time.Sleep(200 * time.Millisecond)
 					}
 				}
-				
+
 				// Recreate interface with fresh fd
 				logrus.Infof("Recreating interface %s...", savedInterface)
 				if err := netinfo.CreateTUN(savedInterface); err != nil {
@@ -222,14 +233,14 @@ func RegisterAgent(agent *controller.LigoloAgent) error {
 			// Now recreate listeners on the agent side with the new session
 			for _, listenerInfo := range listenersToRestore {
 				logrus.Infof("Restoring listener: [%s] %s => %s", listenerInfo.network, listenerInfo.listenerAddr, listenerInfo.redirectAddr)
-				
+
 				// AddListener will create a new listener on the agent side
 				proxyListener, err := registeredAgents.AddListener(listenerInfo.listenerAddr, listenerInfo.network, listenerInfo.redirectAddr)
 				if err != nil {
 					logrus.Errorf("Failed to restore listener: %v", err)
 					continue
 				}
-				
+
 				// Start the relay for the new listener
 				go func(l *proxy.LigoloListener, a *controller.LigoloAgent) {
 					err := l.StartRelay()
@@ -237,7 +248,7 @@ func RegisterAgent(agent *controller.LigoloAgent) error {
 						logrus.WithFields(logrus.Fields{"listener": l.String(), "agent": a.Name, "id": a.SessionID}).Warnf("Listener relay ended: %v", err)
 					}
 				}(proxyListener, registeredAgents)
-				
+
 				logrus.Infof("Listener restored successfully: %s", proxyListener.String())
 			}
 			return nil
@@ -254,7 +265,7 @@ func RegisterAgent(agent *controller.LigoloAgent) error {
 			}
 		}
 	}
-	
+
 	AgentCounter++
 	AgentList[AgentCounter] = agent
 	return nil
@@ -265,9 +276,9 @@ func StartTunnel(agent *controller.LigoloAgent, tunName string) error {
 	if err != nil {
 		return err
 	}
-	
+
 	interfaceExists := netinfo.InterfaceExist(tunName)
-	
+
 	// Create interface if needed
 	if _, ok := configState[tunName]; ok {
 		if runtime.GOOS == "linux" && !interfaceExists {
@@ -286,7 +297,7 @@ func StartTunnel(agent *controller.LigoloAgent, tunName string) error {
 	logrus.Infof("Starting tunnel to %s (%s)", agent.Name, agent.SessionID)
 	ligoloStack, err := proxy.NewLigoloTunnel(netstack.StackSettings{
 		TunName:     tunName,
-		MaxInflight: 4096,
+		MaxInflight: maxInflight,
 	})
 	if err != nil {
 		return err
@@ -320,7 +331,7 @@ func StartTunnel(agent *controller.LigoloAgent, tunName string) error {
 	agent.Running = true
 
 	ctx, cancelTunnel := context.WithCancel(context.Background())
-	
+
 	go ligoloStack.HandleSession(agent.Session, ctx)
 
 	// Watchdog
@@ -331,7 +342,7 @@ func StartTunnel(agent *controller.LigoloAgent, tunName string) error {
 				logrus.Infof("Closing tunnel to %s (%s)...", agent.Name, agent.SessionID)
 				cancelTunnel()
 				agent.Running = false
-				
+
 				// Clean up routes on user stop
 				if netinfo.InterfaceExist(agent.Interface) {
 					tun, err := netinfo.GetTunByName(agent.Interface)
@@ -348,14 +359,14 @@ func StartTunnel(agent *controller.LigoloAgent, tunName string) error {
 					}
 				}
 				return
-				
+
 			case <-agent.Session.CloseChan():
 				logrus.Warnf("Lost tunnel connection with agent %s (%s)!", agent.Name, agent.SessionID)
-				
+
 				// FIXED: Properly clean up the old tunnel when agent drops
 				agent.Running = false
 				cancelTunnel()
-				
+
 				// CRITICAL FIX: Remove routes from the stale interface
 				// These routes point to the old (now closed) TUN fd
 				if netinfo.InterfaceExist(agent.Interface) {
@@ -380,7 +391,7 @@ func StartTunnel(agent *controller.LigoloAgent, tunName string) error {
 						logrus.Warnf("Could not destroy interface: %v", err)
 					}
 				}
-				
+
 				if currentAgent, ok := AgentList[CurrentAgentID]; ok {
 					if currentAgent.SessionID == agent.SessionID {
 						App.SetDefaultPrompt()
@@ -472,18 +483,19 @@ func Run() {
 		Flags: func(f *grumble.Flags) {
 			f.StringL("ip", "", "The agent ip:port")
 			f.BoolL("ignore-cert", false, "Ignore TLS certificate verification")
+			f.StringL("accept-fingerprint", "", "accept certificates matching the following SHA256 fingerprint (hex format)")
 		},
 		Run: func(c *grumble.Context) error {
 			tlsConfig := &tls.Config{}
 			tlsConfig.InsecureSkipVerify = true
-
+			acceptFingerprint := c.Flags.String("accept-fingerprint")
 			remoteConn, err := tls.Dial("tcp", c.Flags.String("ip"), tlsConfig)
 			if err != nil {
 				return err
 			}
-			if !c.Flags.Bool("ignore-cert") {
-				cert := remoteConn.ConnectionState().PeerCertificates[0].Raw
-				shaSum := sha256.Sum256(cert)
+			cert := remoteConn.ConnectionState().PeerCertificates[0].Raw
+			shaSum := sha256.Sum256(cert)
+			if !c.Flags.Bool("ignore-cert") && acceptFingerprint == "" {
 				confirmTLS := false
 				prompt := &survey.Confirm{
 					Message: fmt.Sprintf("TLS Certificate Fingerprint is: %X, connect?", shaSum),
@@ -492,6 +504,16 @@ func Run() {
 				if !confirmTLS {
 					remoteConn.Close()
 					return errors.New("connection aborted (user did not validate TLS cert)")
+				}
+			}
+			if acceptFingerprint != "" {
+				crtMatch, decodeErr := hex.DecodeString(acceptFingerprint)
+				if decodeErr != nil {
+					return fmt.Errorf("invalid cert fingerprint: %v\n", decodeErr)
+				}
+				if bytes.Compare(crtMatch, shaSum[:]) != 0 {
+					remoteConn.Close()
+					return fmt.Errorf("certificate does not match fingerprint: %X != %X", shaSum, crtMatch)
 				}
 			}
 
@@ -612,7 +634,7 @@ func Run() {
 		},
 	})
 
-App.AddCommand(&grumble.Command{
+	App.AddCommand(&grumble.Command{
 		Name:  "ifconfig",
 		Help:  "Show agent interfaces",
 		Usage: "ifconfig",
